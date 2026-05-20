@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>MemoAI</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Noto Sans JP', -apple-system, sans-serif; background: #F5F5F7; color: #111; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  textarea { -webkit-appearance: none; }
+  input { -webkit-appearance: none; }
+  button { -webkit-tap-highlight-color: transparent; }
+</style>
+</head>
+<body>
+
+<div id="app"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script>
+const { useState, useRef, useEffect } = React;
+
+const CATEGORIES = ["アイデア", "タスク", "メモ", "会議", "インスピレーション", "その他"];
+const CAT_COLORS = {
+  "アイデア":           { bg: "#FEF9C3", text: "#A16207", icon: "💡" },
+  "タスク":             { bg: "#DCFCE7", text: "#166534", icon: "✅" },
+  "メモ":               { bg: "#F0FDF4", text: "#15803D", icon: "📝" },
+  "会議":               { bg: "#DBEAFE", text: "#1E40AF", icon: "🤝" },
+  "インスピレーション": { bg: "#FEE2E2", text: "#991B1B", icon: "✨" },
+  "その他":             { bg: "#F3F4F6", text: "#374151", icon: "📌" },
+};
+
+const GAS_CODE = `function doPost(e) {
+  const sheet = SpreadsheetApp
+    .getActiveSpreadsheet().getActiveSheet();
+  const d = JSON.parse(e.postData.contents);
+  sheet.appendRow([
+    d.datetime, d.category,
+    (d.tags||[]).join(", "),
+    d.summary, d.content
+  ]);
+  return ContentService
+    .createTextOutput(JSON.stringify({status:"ok"}))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+function MemoApp() {
+  const [screen, setScreen] = useState("home");
+  const [text, setText] = useState("");
+  const [memos, setMemos] = useState([]);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [toast, setToast] = useState(null);
+  const [gasUrl, setGasUrl] = useState("");
+  const [geminiKey, setGeminiKey] = useState("");
+  const [filterCat, setFilterCat] = useState("すべて");
+  const recognitionRef = useRef(null);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("memos_v5");
+    if (saved) setMemos(JSON.parse(saved));
+    const key = localStorage.getItem("geminiKey");
+    if (key) setGeminiKey(key); else setScreen("settings");
+    const url = localStorage.getItem("gasUrl");
+    if (url) setGasUrl(url);
+  }, []);
+
+  const saveMemos = (list) => { setMemos(list); localStorage.setItem("memos_v5", JSON.stringify(list)); };
+  const showToast = (msg, type = "success") => { setToast({ msg, type }); setTimeout(() => setToast(null), 2500); };
+
+  const startVoice = () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { showToast("音声入力非対応のブラウザです", "error"); return; }
+    const rec = new SR();
+    rec.lang = "ja-JP"; rec.interimResults = true;
+    rec.onresult = (e) => setText(Array.from(e.results).map(r => r[0].transcript).join(""));
+    rec.onerror = () => { setIsRecording(false); showToast("音声認識エラー", "error"); };
+    rec.onend = () => setIsRecording(false);
+    recognitionRef.current = rec;
+    rec.start(); setIsRecording(true);
+  };
+  const stopVoice = () => { recognitionRef.current?.stop(); setIsRecording(false); };
+
+  const classifyWithGemini = async (content) => {
+    const key = geminiKey || localStorage.getItem("geminiKey");
+    if (!key) throw new Error("APIキーを設定してください");
+    const prompt = `メモを分類してJSONのみ返してください（余分なテキスト不要）:\n{"category":"カテゴリ名","tags":["タグ1","タグ2"],"summary":"15字以内"}\nカテゴリ: ${CATEGORIES.join("、")}\nメモ: ${content}`;
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${key}`,
+      { method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({ contents:[{parts:[{text:prompt}]}], generationConfig:{temperature:0.1,maxOutputTokens:256} }) }
+    );
+    const data = await res.json();
+    if (data.error) throw new Error(data.error.message);
+    const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    try { return JSON.parse(raw.replace(/```json?|```/g,"").trim()); }
+    catch { return { category:"その他", tags:[], summary:content.slice(0,15) }; }
+  };
+
+  const sendToGAS = async (memo) => {
+    const url = gasUrl || localStorage.getItem("gasUrl");
+    if (!url) return;
+    try { await fetch(url, { method:"POST", mode:"no-cors", headers:{"Content-Type":"application/json"}, body:JSON.stringify(memo) }); } catch {}
+  };
+
+  const handleSubmit = async () => {
+    if (!text.trim() || isProcessing) return;
+    setIsProcessing(true);
+    try {
+      const c = await classifyWithGemini(text.trim());
+      const memo = { id:Date.now(), content:text.trim(), category:c.category||"その他", tags:c.tags||[], summary:c.summary||text.trim().slice(0,15), datetime:new Date().toLocaleString("ja-JP"), ts:Date.now() };
+      saveMemos([memo, ...memos]);
+      await sendToGAS(memo);
+      setText("");
+      showToast("保存しました ✓");
+    } catch(e) { showToast(e.message, "error"); }
+    setIsProcessing(false);
+  };
+
+  const deleteMemo = (id) => saveMemos(memos.filter(m => m.id !== id));
+  const recent10 = memos.slice(0, 10);
+  const hasKey = !!geminiKey;
+
+  // HOME
+  const HomeScreen = () => React.createElement('div', { style: { padding:"24px 16px 0" } },
+    React.createElement('div', { style: { background:"#fff", borderRadius:20, border:"1px solid #EBEBEB", padding:"18px 16px 14px", boxShadow:"0 2px 18px rgba(0,0,0,0.07)", marginBottom:28 } },
+      React.createElement('textarea', {
+        value: text, onChange: e => setText(e.target.value),
+        placeholder: "メモ・アイデアを入力...", rows: 4,
+        onKeyDown: e => { if(e.ctrlKey && e.key==="Enter") handleSubmit(); },
+        style: { width:"100%", border:"none", outline:"none", fontSize:17, lineHeight:1.65, color:"#111", resize:"none", fontFamily:"inherit", background:"transparent", boxSizing:"border-box" }
+      }),
+      React.createElement('div', { style: { display:"flex", gap:10, marginTop:10, paddingTop:12, borderTop:"1px solid #F5F5F5" } },
+        React.createElement('button', {
+          onClick: isRecording ? stopVoice : startVoice,
+          style: { flex:1, display:"flex", alignItems:"center", justifyContent:"center", gap:6,
+            background: isRecording ? "#FEF2F2" : "#F5F5F7",
+            border: `1.5px solid ${isRecording ? "#FCA5A5" : "transparent"}`,
+            borderRadius:12, color: isRecording ? "#EF4444" : "#555",
+            padding:"13px 0", cursor:"pointer", fontSize:15, fontWeight:500, fontFamily:"inherit" }
+        }, React.createElement('span', { style:{fontSize:19} }, isRecording ? "⏹" : "🎤"), isRecording ? "停止" : "音声"),
+        React.createElement('button', {
+          onClick: handleSubmit, disabled: !text.trim() || isProcessing,
+          style: { flex:2.2, display:"flex", alignItems:"center", justifyContent:"center", gap:6,
+            background: text.trim() && !isProcessing ? "#3B82F6" : "#EBEBEB",
+            border:"none", borderRadius:12,
+            color: text.trim() && !isProcessing ? "#fff" : "#BBBBC0",
+            padding:"13px 0", cursor: text.trim() && !isProcessing ? "pointer" : "default",
+            fontSize:15, fontWeight:600, fontFamily:"inherit" }
+        }, isProcessing ? "分類中..." : "保存する")
+      )
+    ),
+    recent10.length > 0 && React.createElement('div', null,
+      React.createElement('div', { style: { display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12, paddingLeft:2 } },
+        React.createElement('span', { style: { fontSize:13, fontWeight:600, color:"#888" } }, "最近のメモ"),
+        React.createElement('button', { onClick: () => setScreen("history"), style: { background:"none", border:"none", color:"#3B82F6", fontSize:13, cursor:"pointer", padding:0, fontFamily:"inherit" } }, "すべて見る →")
+      ),
+      React.createElement('div', { style: { display:"flex", flexDirection:"column", gap:9 } },
+        recent10.map(memo => {
+          const s = CAT_COLORS[memo.category] || CAT_COLORS["その他"];
+          return React.createElement('div', { key: memo.id, style: { background:"#fff", border:"1px solid #F0F0F0", borderRadius:14, padding:"13px 14px", display:"flex", alignItems:"flex-start", gap:10 } },
+            React.createElement('div', { style: { flex:1, minWidth:0 } },
+              React.createElement('div', { style: { display:"flex", alignItems:"center", gap:6, marginBottom:5, flexWrap:"wrap" } },
+                React.createElement('span', { style: { background:s.bg, color:s.text, padding:"2px 9px", borderRadius:100, fontSize:11, fontWeight:600, whiteSpace:"nowrap" } }, `${s.icon} ${memo.category}`),
+                ...memo.tags.slice(0,2).map(tag => React.createElement('span', { key:tag, style: { fontSize:11, color:"#AAAAAA" } }, `#${tag}`))
+              ),
+              React.createElement('div', { style: { fontSize:14, color:"#333", lineHeight:1.55, overflow:"hidden", display:"-webkit-box", WebkitLineClamp:2, WebkitBoxOrient:"vertical" } }, memo.content),
+              React.createElement('div', { style: { fontSize:11, color:"#CCCCCC", marginTop:5 } }, memo.datetime)
+            ),
+            React.createElement('button', { onClick: () => deleteMemo(memo.id), style: { background:"none", border:"none", color:"#DDDDDD", cursor:"pointer", fontSize:18, padding:"0 0 0 4px", lineHeight:1, flexShrink:0 } }, "×")
+          );
+        })
+      )
+    ),
+    memos.length === 0 && React.createElement('div', { style: { textAlign:"center", paddingTop:56, color:"#CCCCCC" } },
+      React.createElement('div', { style: { fontSize:44, marginBottom:10 } }, "📝"),
+      React.createElement('div', { style: { fontSize:15 } }, "メモがまだありません")
+    )
+  );
+
+  // HISTORY
+  const HistoryScreen = () => {
+    const filtered = filterCat === "すべて" ? memos : memos.filter(m => m.category === filterCat);
+    return React.createElement('div', { style: { padding:"20px 16px 0" } },
+      React.createElement('div', { style: { display:"flex", gap:7, marginBottom:16, overflowX:"auto", paddingBottom:4, WebkitOverflowScrolling:"touch" } },
+        ["すべて", ...CATEGORIES].map(cat =>
+          React.createElement('button', { key:cat, onClick: () => setFilterCat(cat),
+            style: { background: filterCat===cat ? "#3B82F6" : "#fff",
+              border:`1px solid ${filterCat===cat ? "#3B82F6" : "#E8E8E8"}`,
+              borderRadius:100, color: filterCat===cat ? "#fff" : "#666",
+              padding:"6px 14px", cursor:"pointer", fontSize:12, fontWeight:500, fontFamily:"inherit", whiteSpace:"nowrap", flexShrink:0 }
+          }, cat==="すべて" ? `すべて (${memos.length})` : `${CAT_COLORS[cat]?.icon} ${cat}`)
+        )
+      ),
+      React.createElement('div', { style: { display:"flex", flexDirection:"column", gap:9 } },
+        filtered.length === 0
+          ? React.createElement('div', { style: { textAlign:"center", padding:"48px 0", color:"#CCCCCC", fontSize:14 } }, "メモがありません")
+          : filtered.map(memo => {
+            const s = CAT_COLORS[memo.category] || CAT_COLORS["その他"];
+            return React.createElement('div', { key:memo.id, style: { background:"#fff", border:"1px solid #F0F0F0", borderRadius:14, padding:"14px", display:"flex", alignItems:"flex-start", gap:10 } },
+              React.createElement('div', { style: { flex:1, minWidth:0 } },
+                React.createElement('div', { style: { display:"flex", alignItems:"center", gap:6, flexWrap:"wrap", marginBottom:6 } },
+                  React.createElement('span', { style: { background:s.bg, color:s.text, padding:"2px 9px", borderRadius:100, fontSize:11, fontWeight:600 } }, `${s.icon} ${memo.category}`),
+                  ...memo.tags.map(tag => React.createElement('span', { key:tag, style: { fontSize:11, color:"#AAAAAA" } }, `#${tag}`))
+                ),
+                React.createElement('div', { style: { fontSize:14, color:"#333", lineHeight:1.6 } }, memo.content),
+                React.createElement('div', { style: { fontSize:11, color:"#CCCCCC", marginTop:6 } }, memo.datetime)
+              ),
+              React.createElement('button', { onClick: () => deleteMemo(memo.id), style: { background:"none", border:"none", color:"#DDDDDD", cursor:"pointer", fontSize:18, padding:"0 0 0 4px", lineHeight:1, flexShrink:0 } }, "×")
+            );
+          })
+      )
+    );
+  };
+
+  // SETTINGS
+  const SettingsScreen = () => {
+    const [localKey, setLocalKey] = useState(geminiKey);
+    const [localUrl, setLocalUrl] = useState(gasUrl);
+    const save = () => {
+      setGeminiKey(localKey); setGasUrl(localUrl);
+      localStorage.setItem("geminiKey", localKey);
+      localStorage.setItem("gasUrl", localUrl);
+      showToast("設定を保存しました");
+      setScreen("home");
+    };
+    return React.createElement('div', { style: { padding:"24px 16px 0" } },
+      React.createElement('div', { style: { display:"flex", flexDirection:"column", gap:14 } },
+        React.createElement('div', { style: { background:"#fff", borderRadius:16, border:"1px solid #EBEBEB", padding:"18px 16px" } },
+          React.createElement('div', { style: { fontSize:13, fontWeight:700, color:"#111", marginBottom:4 } }, "🔑 Gemini API Key"),
+          React.createElement('div', { style: { fontSize:12, color:"#AAA", marginBottom:12, lineHeight:1.6 } }, "aistudio.google.com → Get API key → Create API key"),
+          React.createElement('input', { type:"password", value:localKey, onChange:e=>setLocalKey(e.target.value), placeholder:"AIza...",
+            style: { width:"100%", border:"1px solid #E8E8E8", borderRadius:10, padding:"12px", fontSize:14, outline:"none", boxSizing:"border-box", fontFamily:"inherit", color:"#111" } })
+        ),
+        React.createElement('div', { style: { background:"#fff", borderRadius:16, border:"1px solid #EBEBEB", padding:"18px 16px" } },
+          React.createElement('div', { style: { fontSize:13, fontWeight:700, color:"#111", marginBottom:4 } }, "📊 Google Sheets 連携（任意）"),
+          React.createElement('div', { style: { fontSize:12, color:"#AAA", marginBottom:12, lineHeight:1.6 } }, "Apps Script のデプロイ URL を入力すると自動でスプレッドシートに保存されます"),
+          React.createElement('input', { value:localUrl, onChange:e=>setLocalUrl(e.target.value), placeholder:"https://script.google.com/macros/s/...",
+            style: { width:"100%", border:"1px solid #E8E8E8", borderRadius:10, padding:"12px", fontSize:14, outline:"none", boxSizing:"border-box", fontFamily:"inherit", color:"#111" } }),
+          React.createElement('details', { style: { marginTop:14 } },
+            React.createElement('summary', { style: { fontSize:12, color:"#3B82F6", cursor:"pointer" } }, "Apps Script コードを見る"),
+            React.createElement('pre', { style: { background:"#F8F9FA", border:"1px solid #EBEBEB", borderRadius:10, padding:12, fontSize:11, marginTop:10, overflowX:"auto", lineHeight:1.7, fontFamily:"monospace", WebkitOverflowScrolling:"touch" } }, GAS_CODE)
+          )
+        ),
+        React.createElement('button', { onClick:save,
+          style: { background:"#3B82F6", border:"none", borderRadius:14, color:"#fff", padding:"16px 0", cursor:"pointer", fontSize:16, fontWeight:700, fontFamily:"inherit" }
+        }, "保存する")
+      )
+    );
+  };
+
+  const tabs = [
+    { id:"home", icon:"✏️", label:"ホーム" },
+    { id:"history", icon:"📋", label:"履歴" },
+    { id:"settings", icon:"⚙️", label:"設定" },
+  ];
+
+  return React.createElement('div', { style: { minHeight:"100vh", background:"#F5F5F7", fontFamily:"'Noto Sans JP', -apple-system, sans-serif", color:"#111" } },
+    // Toast
+    toast && React.createElement('div', { style: { position:"fixed", top:24, left:"50%", transform:"translateX(-50%)", zIndex:9999,
+      background: toast.type==="error" ? "#EF4444" : "#22C55E",
+      color:"#fff", padding:"10px 22px", borderRadius:100, fontWeight:500, fontSize:13,
+      boxShadow:"0 4px 16px rgba(0,0,0,0.12)", whiteSpace:"nowrap" } }, toast.msg),
+    // Header
+    React.createElement('div', { style: { background:"#fff", borderBottom:"1px solid #EBEBEB", padding:"16px 20px",
+      display:"flex", alignItems:"center", justifyContent:"space-between", position:"sticky", top:0, zIndex:50 } },
+      React.createElement('span', { style: { fontWeight:700, fontSize:17, letterSpacing:-0.3 } }, "🧠 MemoAI"),
+      !hasKey && screen !== "settings" && React.createElement('button', { onClick: () => setScreen("settings"),
+        style: { background:"#FEF2F2", border:"none", borderRadius:8, color:"#EF4444", padding:"6px 13px", cursor:"pointer", fontSize:12, fontWeight:600, fontFamily:"inherit" }
+      }, "⚠ 設定が必要")
+    ),
+    // Content
+    React.createElement('div', { style: { paddingBottom:80 } },
+      screen === "home"     && React.createElement(HomeScreen),
+      screen === "history"  && React.createElement(HistoryScreen),
+      screen === "settings" && React.createElement(SettingsScreen)
+    ),
+    // Tab bar
+    React.createElement('div', { style: { position:"fixed", bottom:0, left:0, right:0, background:"#fff",
+      borderTop:"1px solid #EBEBEB", display:"flex", zIndex:50, paddingBottom:"env(safe-area-inset-bottom)" } },
+      tabs.map(tab =>
+        React.createElement('button', { key:tab.id, onClick: () => setScreen(tab.id),
+          style: { flex:1, display:"flex", flexDirection:"column", alignItems:"center", gap:3,
+            padding:"10px 0 12px", background:"none", border:"none", cursor:"pointer", fontFamily:"inherit",
+            color: screen===tab.id ? "#3B82F6" : "#BBBBBB" }
+        },
+          React.createElement('span', { style: { fontSize:22 } }, tab.icon),
+          React.createElement('span', { style: { fontSize:10, fontWeight: screen===tab.id ? 700 : 400 } }, tab.label)
+        )
+      )
+    )
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById('app'));
+root.render(React.createElement(MemoApp));
+</script>
+</body>
+</html>
